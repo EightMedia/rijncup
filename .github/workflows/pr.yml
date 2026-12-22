@@ -1,0 +1,151 @@
+# Public repo: cannot call the shared reusable workflows, which are private.
+# These inline jobs mirror the shared suite where it applies to a static site without
+# dependencies or build step: secrets, Semgrep and a homepage check.
+name: PR checks
+
+on:
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  BETTERLEAKS_IMAGE: ghcr.io/betterleaks/betterleaks@sha256:e3b95b0db6c2735db17165c009b0ad6d9cef34fb4578659232b98f69d7346cac
+  SEMGREP_VERSION: "1.189.0"
+
+jobs:
+  secrets:
+    name: Secrets
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Betterleaks op de PR-commits
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -uo pipefail
+          if [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
+            BASE_SHA="$(git merge-base origin/${{ github.event.repository.default_branch }} HEAD)"
+            HEAD_SHA="$(git rev-parse HEAD)"
+          fi
+          echo "Scan: $BASE_SHA..$HEAD_SHA"
+
+          docker pull -q "$BETTERLEAKS_IMAGE" >/dev/null
+          rc=0
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/repo" \
+            -v "$RUNNER_TEMP:/out" \
+            -w /repo \
+            "$BETTERLEAKS_IMAGE" git /repo \
+              --log-opts="$BASE_SHA..$HEAD_SHA" \
+              --redact=100 \
+              --no-banner \
+              --report-format json \
+              --report-path /out/betterleaks.json \
+              --exit-code 2 || rc=$?
+
+          if [ "$rc" -eq 0 ]; then
+            echo "Geen secrets gevonden in de commits van deze PR." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "$rc" -ne 2 ]; then
+            echo "::error::Betterleaks kon niet draaien (exit $rc)."
+            exit "$rc"
+          fi
+
+          {
+            echo "### Secrets gevonden"
+            echo
+            echo "| Regel | Bestand | Regelnr. | Commit |"
+            echo "|---|---|---|---|"
+            jq -r '.[] | "| \(.RuleID) | \(.File) | \(.StartLine) | \(.Commit[0:8]) |"' "$RUNNER_TEMP/betterleaks.json"
+            echo
+            echo "Verwijder het secret uit de code én roteer het bij de dienst: het staat al in de git-history."
+            echo "Valse melding? Zet de fingerprint in \`.betterleaksignore\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+          jq -r '.[] | "::error file=\(.File),line=\(.StartLine)::Mogelijk secret (\(.RuleID)) in commit \(.Commit[0:8]). Fingerprint: \(.Fingerprint)"' "$RUNNER_TEMP/betterleaks.json"
+          exit 1
+
+  semgrep:
+    name: Semgrep
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Semgrep installeren
+        run: pipx install "semgrep==$SEMGREP_VERSION"
+
+      - name: Semgrep op nieuwe code
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CONFIGS: p/javascript
+        run: |
+          set -uo pipefail
+          if [ -z "$BASE_SHA" ]; then
+            BASE_SHA="$(git merge-base origin/${{ github.event.repository.default_branch }} HEAD)"
+          fi
+          args=(scan --metrics=off --quiet --json --output "$RUNNER_TEMP/semgrep.json" --baseline-commit "$BASE_SHA")
+          for c in $CONFIGS; do args+=(--config "$c"); done
+          [ -f .semgrep.yml ] && args+=(--config .semgrep.yml)
+
+          rc=0; semgrep "${args[@]}" . || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::Semgrep kon niet draaien (exit $rc)."
+            exit "$rc"
+          fi
+
+          jq -r '.results[] |
+            (if .extra.severity == "ERROR" then "error" else "warning" end) as $lvl
+            | (.check_id | sub("^.*_temp\\."; "")) as $id
+            | "::\($lvl) file=\(.path),line=\(.start.line)::\($id): \(.extra.message | gsub("\n"; " "))"' \
+            "$RUNNER_TEMP/semgrep.json"
+
+          errors=$(jq '[.results[] | select(.extra.severity == "ERROR")] | length' "$RUNNER_TEMP/semgrep.json")
+          warnings=$(jq '[.results[] | select(.extra.severity != "ERROR")] | length' "$RUNNER_TEMP/semgrep.json")
+          echo "Semgrep: $errors errors, $warnings warnings in nieuwe code." >> "$GITHUB_STEP_SUMMARY"
+          if [ "$errors" -gt 0 ]; then
+            echo "::error::Semgrep vond $errors bevinding(en) met severity ERROR. Los ze op of markeer een valse melding met een 'nosemgrep'-comment."
+            exit 1
+          fi
+
+  homepage:
+    name: Homepage
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Validate vercel.json
+        run: jq empty vercel.json
+
+      - name: Check homepage and local assets
+        run: |
+          set -euo pipefail
+          python3 -m http.server 3000 >/dev/null 2>&1 &
+          trap 'kill $!' EXIT
+          curl -sf --retry 15 --retry-delay 1 --retry-connrefused -o "$RUNNER_TEMP/index.html" http://localhost:3000/
+          failed=0
+          for path in $(grep -oE '(src|href)="(assets|css|js)/[^"]+"' "$RUNNER_TEMP/index.html" | cut -d'"' -f2 | sort -u); do
+            # Commented-out download link; the file is added by the client later.
+            [ "$path" = "assets/downloads/klassement.xlsx" ] && continue
+            curl -sf -o /dev/null "http://localhost:3000/$path" || { echo "::error::Missing asset: $path"; failed=1; }
+          done
+          exit "$failed"
